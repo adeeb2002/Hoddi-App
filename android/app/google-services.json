@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "652802568549",
+    "project_id": "gen-lang-client-0331222558",
+    "storage_bucket": "gen-lang-client-0331222558.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:652802568549:android:94d73edf5a0999336af18c",
+        "android_client_info": {
+          "package_name": "com.hoodieshop.hoodie_shop"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "652802568549-i5e9rjlk5r5tjadeqa9aikgdfacqdp0h.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.hoodieshop.hoodie_shop",
+            "certificate_hash": "65fa44479996d98bd2389d58e4ca203c5d97d175"
+          }
+        },
+        {
+          "client_id": "652802568549-bfmue3jmduqcb550fvm8975h9ia0dlav.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDHiYpk2IlIRlkR4eVfsg4EvTWgHCCFfx4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "652802568549-bfmue3jmduqcb550fvm8975h9ia0dlav.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

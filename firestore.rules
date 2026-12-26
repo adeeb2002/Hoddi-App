@@ -1,0 +1,598 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: shops
+// Document ID: {shopId} (shared shop code, 4..128 chars matching ^[a-zA-Z0-9_-]+$, default 'hoodie_shop_main'; 'main_shop' is forbidden)
+// Fields (optional parent document locked to owner UID when used):
+//   - owner_uid: string (required, immutable, must equal shopId & request.auth.uid on create)
+//   - allowed_uids: list<string> (required, max 10 UIDs)
+//   - created_at: string (required, immutable, ISO 8601, 19..40 chars)
+//   - updated_at: string (required, ISO 8601, 19..40 chars)
+//
+// Subcollection: shops/{shopId}/products
+// Document ID: {syncId} (1..128 chars, must match data.sync_id)
+// Full Document Fields (when is_deleted == false):
+//   - sync_id: string (required, immutable, == syncId, 1..128 chars)
+//   - name: string (required, 1..200 chars)
+//   - color: string (required, 1..100 chars)
+//   - image_url: string | null (required key, null, '', or http/https URL <= 1000 chars)
+//   - cost_price: number (required, 0..10000000)
+//   - selling_price: number (required, 0..10000000)
+//   - qty_s: int (required, 0..1000000)
+//   - qty_m: int (required, 0..1000000)
+//   - qty_l: int (required, 0..1000000)
+//   - qty_xl: int (required, 0..1000000)
+//   - qty_xxl: int (required, 0..1000000)
+//   - qty_xxxl: int (optional, 0..1000000)
+//   - created_at: string (required, immutable, ISO 8601, 19..40 chars)
+//   - updated_at: string (required, ISO 8601, 19..40 chars)
+//   - is_deleted: bool (required, false on full create/update; true on soft-delete merge update)
+// Tombstone Fields (when created/updated offline as deleted):
+//   - sync_id: string (required, == syncId, 1..128 chars)
+//   - is_deleted: bool (required, must be true)
+//   - updated_at: string (required, ISO 8601, 19..40 chars)
+//
+// Subcollection: shops/{shopId}/orders
+// Document ID: {syncId} (1..128 chars, must match data.sync_id)
+// Contains customer PII (customer_name, customer_phone, customer_address) — strictly shop-member only.
+// Full Document Fields (when is_deleted == false):
+//   - sync_id: string (required, immutable, == syncId, 1..128 chars)
+//   - customer_name: string (required, 1..200 chars)
+//   - customer_phone: string (required, 0..50 chars)
+//   - customer_address: string (required, 0..500 chars)
+//   - order_date: string (required, ISO 8601, 19..40 chars)
+//   - expected_delivery_date: string | null (required key, null or ISO 8601, 19..40 chars)
+//   - total_price: number (required, 0..10000000)
+//   - paid_amount: number (required, 0..10000000)
+//   - notes: string (required, 0..2000 chars)
+//   - status: string (required, enum: new | in_embroidery | ready_for_delivery | delivered | postponed | cancelled)
+//   - created_at: string (required, immutable, ISO 8601, 19..40 chars)
+//   - updated_at: string (required, ISO 8601, 19..40 chars)
+//   - is_deleted: bool (required, false on full create/update; true on soft-delete merge update)
+//   - items: list<map> (required, max 100 elements)
+//   - extras: list<map> (required, max 50 elements)
+//   - payments: list<map> (required, max 100 elements)
+//   - history: list<map> (required, max 200 elements)
+// Tombstone Fields: sync_id, is_deleted (true), updated_at.
+//
+// Subcollection: shops/{shopId}/stock_movements
+// Document ID: {syncId} (1..128 chars, must match data.sync_id)
+// Full Document Fields (when is_deleted == false):
+//   - sync_id: string (required, immutable, == syncId, 1..128 chars)
+//   - product_sync_id: string | null (required key, null or 1..128 chars)
+//   - order_sync_id: string | null (required key, null or 1..128 chars)
+//   - product_name: string (required, 1..200 chars)
+//   - product_color: string (required, 0..100 chars)
+//   - size: string (required, enum: S | M | L | XL | XXL | XXXL)
+//   - quantity_change: int (required, -100000..100000)
+//   - type: string (required, enum: addition | order_deduction | cancellation_return | edit_adjustment | deletion_return | manual_adjustment)
+//   - note: string (required, 0..1000 chars)
+//   - created_at: string (required, immutable, ISO 8601, 19..40 chars)
+//   - updated_at: string (required, ISO 8601, 19..40 chars)
+//   - is_deleted: bool (required, false on full create/update; true on soft-delete merge update)
+// Tombstone Fields: sync_id, is_deleted (true), updated_at.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource (for user-owned documents)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify owner_uid hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('owner_uid' in request.resource.data) ||
+             request.resource.data.owner_uid == request.auth.uid;
+    }
+
+    // Ensure owner_uid field is not modified on update
+    function uidNotModified() {
+      return !('owner_uid' in request.resource.data) ||
+             request.resource.data.owner_uid == resource.data.owner_uid;
+    }
+
+    // Validate shopId is 4..128 alphanumeric/underscore/hyphen chars and NEVER the insecure legacy 'main_shop' literal
+    function isValidShopId(shopId) {
+      return shopId is string &&
+             shopId.size() >= 4 &&
+             shopId.size() <= 128 &&
+             shopId != 'main_shop' &&
+             shopId.matches("^[a-zA-Z0-9_-]+$");
+    }
+
+    // Check if the authenticated user (including Firebase Anonymous Auth) is authorized for this shop.
+    // Multi-device shop sync: any authenticated device configured with a valid shared shopId can sync
+    // products, orders, and stock_movements without requiring a Google account sign-in.
+    function isShopMember(shopId) {
+      return isAuthenticated() && isValidShopId(shopId);
+    }
+
+    // Validate soft-delete tombstone payload (micro-checks inlined to stay well under Firestore expression/call limits)
+    function isValidTombstone(data, syncId) {
+      let fields = ['sync_id', 'is_deleted', 'updated_at'];
+      let k = data.keys();
+      return k.hasOnly(fields) &&
+             k.size() == 3 &&
+             data.sync_id is string &&
+             data.sync_id == syncId &&
+             data.sync_id.size() >= 1 &&
+             data.sync_id.size() <= 128 &&
+             data.is_deleted is bool &&
+             data.is_deleted == true &&
+             data.updated_at is string &&
+             data.updated_at.size() >= 19 &&
+             data.updated_at.size() <= 40 &&
+             data.updated_at[4:5] == '-' &&
+             data.updated_at[7:8] == '-' &&
+             data.updated_at[10:11] == 'T';
+    }
+
+    // ===============================================================
+    // Domain Validators (micro-helpers inlined to keep call depth/count minimal)
+    // ===============================================================
+
+    // Parent shop document validator (for optional multi-account collaboration)
+    function isValidShopDoc(data, shopId) {
+      let fields = ['owner_uid', 'allowed_uids', 'created_at', 'updated_at'];
+      let k = data.keys();
+      return k.hasOnly(fields) &&
+             k.size() == 4 &&
+             data.owner_uid is string &&
+             data.owner_uid == shopId &&
+             data.allowed_uids is list &&
+             data.allowed_uids.size() <= 10 &&
+             (data.allowed_uids.size() == 0 || (data.allowed_uids[0] is string && data.allowed_uids[0].size() >= 1 && data.allowed_uids[0].size() <= 128)) &&
+             data.created_at is string &&
+             data.created_at.size() >= 19 &&
+             data.created_at.size() <= 40 &&
+             data.created_at[4:5] == '-' &&
+             data.created_at[7:8] == '-' &&
+             data.created_at[10:11] == 'T' &&
+             data.updated_at is string &&
+             data.updated_at.size() >= 19 &&
+             data.updated_at.size() <= 40 &&
+             data.updated_at[4:5] == '-' &&
+             data.updated_at[7:8] == '-' &&
+             data.updated_at[10:11] == 'T';
+    }
+
+    // Full product document validator
+    function isValidFullProduct(data, syncId) {
+      let fields = [
+        'sync_id', 'name', 'color', 'image_url',
+        'cost_price', 'selling_price',
+        'qty_s', 'qty_m', 'qty_l', 'qty_xl', 'qty_xxl', 'qty_xxxl',
+        'created_at', 'updated_at', 'is_deleted'
+      ];
+      let requiredFields = [
+        'sync_id', 'name', 'color', 'image_url',
+        'cost_price', 'selling_price',
+        'qty_s', 'qty_m', 'qty_l', 'qty_xl', 'qty_xxl',
+        'created_at', 'updated_at', 'is_deleted'
+      ];
+      let k = data.keys();
+      return k.hasOnly(fields) &&
+             k.hasAll(requiredFields) &&
+             data.sync_id is string &&
+             data.sync_id == syncId &&
+             data.sync_id.size() >= 1 &&
+             data.sync_id.size() <= 128 &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 200 &&
+             data.color is string &&
+             data.color.size() >= 1 &&
+             data.color.size() <= 100 &&
+             (data.image_url == null ||
+              data.image_url == '' ||
+              (data.image_url is string &&
+               data.image_url.size() >= 8 &&
+               data.image_url.size() <= 1000 &&
+               (data.image_url[0:8] == 'https://' || data.image_url[0:7] == 'http://'))) &&
+             data.cost_price is number && data.cost_price >= 0 && data.cost_price <= 10000000 &&
+             data.selling_price is number && data.selling_price >= 0 && data.selling_price <= 10000000 &&
+             data.qty_s is int && data.qty_s >= 0 && data.qty_s <= 1000000 &&
+             data.qty_m is int && data.qty_m >= 0 && data.qty_m <= 1000000 &&
+             data.qty_l is int && data.qty_l >= 0 && data.qty_l <= 1000000 &&
+             data.qty_xl is int && data.qty_xl >= 0 && data.qty_xl <= 1000000 &&
+             data.qty_xxl is int && data.qty_xxl >= 0 && data.qty_xxl <= 1000000 &&
+             (!('qty_xxxl' in data) || (data.qty_xxxl is int && data.qty_xxxl >= 0 && data.qty_xxxl <= 1000000)) &&
+             data.created_at is string &&
+             data.created_at.size() >= 19 &&
+             data.created_at.size() <= 40 &&
+             data.created_at[4:5] == '-' &&
+             data.created_at[7:8] == '-' &&
+             data.created_at[10:11] == 'T' &&
+             data.updated_at is string &&
+             data.updated_at.size() >= 19 &&
+             data.updated_at.size() <= 40 &&
+             data.updated_at[4:5] == '-' &&
+             data.updated_at[7:8] == '-' &&
+             data.updated_at[10:11] == 'T' &&
+             data.is_deleted is bool &&
+             data.is_deleted == false;
+    }
+
+    function isValidProductCreate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? isValidTombstone(data, syncId)
+               : isValidFullProduct(data, syncId));
+    }
+
+    function isValidProductUpdate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? ('created_at' in resource.data
+                   // Soft-delete merge onto an existing full document: only is_deleted and updated_at may change
+                   ? ('sync_id' in data &&
+                      data.sync_id is string &&
+                      data.sync_id == syncId &&
+                      data.sync_id == resource.data.sync_id &&
+                      data.sync_id.size() >= 1 &&
+                      data.sync_id.size() <= 128 &&
+                      'updated_at' in data &&
+                      data.updated_at is string &&
+                      data.updated_at.size() >= 19 &&
+                      data.updated_at.size() <= 40 &&
+                      data.updated_at[4:5] == '-' &&
+                      data.updated_at[7:8] == '-' &&
+                      data.updated_at[10:11] == 'T' &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_deleted', 'updated_at']))
+                   // Updating a tombstone with another tombstone
+                   : (isValidTombstone(data, syncId) &&
+                      data.sync_id == resource.data.sync_id))
+               // Full document update (or restoring a tombstone into a full document)
+               : (isValidFullProduct(data, syncId) &&
+                  data.sync_id == resource.data.sync_id &&
+                  (!('created_at' in resource.data) || data.created_at == resource.data.created_at)));
+    }
+
+    // Order nested element validators (micro-helpers inlined)
+    function isValidOrderItem(item) {
+      let fields = [
+        'sync_id', 'product_sync_id', 'product_name', 'product_color',
+        'size', 'quantity', 'embroidery_description', 'design_image_url',
+        'unit_price', 'unit_cost'
+      ];
+      return item is map &&
+             item.keys().hasOnly(fields) &&
+             item.keys().size() == 10 &&
+             item.sync_id is string &&
+             item.sync_id.size() >= 1 &&
+             item.sync_id.size() <= 128 &&
+             (item.product_sync_id == null ||
+              (item.product_sync_id is string &&
+               item.product_sync_id.size() >= 1 &&
+               item.product_sync_id.size() <= 128)) &&
+             item.product_name is string &&
+             item.product_name.size() >= 1 &&
+             item.product_name.size() <= 200 &&
+             item.product_color is string &&
+             item.product_color.size() <= 100 &&
+             item.size is string &&
+             item.size in ['S', 'M', 'L', 'XL', 'XXL', 'XXXL'] &&
+             item.quantity is int &&
+             item.quantity >= 1 &&
+             item.quantity <= 100000 &&
+             item.embroidery_description is string &&
+             item.embroidery_description.size() <= 1000 &&
+             (item.design_image_url == null ||
+              item.design_image_url == '' ||
+              (item.design_image_url is string &&
+               item.design_image_url.size() >= 8 &&
+               item.design_image_url.size() <= 1000 &&
+               (item.design_image_url[0:8] == 'https://' || item.design_image_url[0:7] == 'http://'))) &&
+             item.unit_price is number && item.unit_price >= 0 && item.unit_price <= 10000000 &&
+             item.unit_cost is number && item.unit_cost >= 0 && item.unit_cost <= 10000000;
+    }
+
+    function isValidOrderExtra(extra) {
+      let fields = ['sync_id', 'amount', 'reason', 'created_at'];
+      return extra is map &&
+             extra.keys().hasOnly(fields) &&
+             extra.keys().size() == 4 &&
+             extra.sync_id is string &&
+             extra.sync_id.size() >= 1 &&
+             extra.sync_id.size() <= 128 &&
+             extra.amount is number && extra.amount >= 0 && extra.amount <= 10000000 &&
+             extra.reason is string && extra.reason.size() <= 500 &&
+             extra.created_at is string &&
+             extra.created_at.size() >= 19 &&
+             extra.created_at.size() <= 40;
+    }
+
+    function isValidOrderPayment(payment) {
+      let fields = ['sync_id', 'amount', 'payment_date', 'note'];
+      return payment is map &&
+             payment.keys().hasOnly(fields) &&
+             payment.keys().size() == 4 &&
+             payment.sync_id is string &&
+             payment.sync_id.size() >= 1 &&
+             payment.sync_id.size() <= 128 &&
+             payment.amount is number && payment.amount >= 0 && payment.amount <= 10000000 &&
+             payment.payment_date is string &&
+             payment.payment_date.size() >= 19 &&
+             payment.payment_date.size() <= 40 &&
+             payment.note is string && payment.note.size() <= 500;
+    }
+
+    function isValidOrderHistory(entry) {
+      let fields = ['sync_id', 'action_type', 'description', 'created_at'];
+      return entry is map &&
+             entry.keys().hasOnly(fields) &&
+             entry.keys().size() == 4 &&
+             entry.sync_id is string &&
+             entry.sync_id.size() >= 1 &&
+             entry.sync_id.size() <= 128 &&
+             entry.action_type is string &&
+             entry.action_type in [
+               'created', 'edited', 'item_added', 'extra_added',
+               'payment_recorded', 'postponed', 'status_changed', 'cancelled'
+             ] &&
+             entry.description is string && entry.description.size() <= 1000 &&
+             entry.created_at is string &&
+             entry.created_at.size() >= 19 &&
+             entry.created_at.size() <= 40;
+    }
+
+    // Full order document validator (micro-helpers inlined)
+    function isValidFullOrder(data, syncId) {
+      let fields = [
+        'sync_id', 'customer_name', 'customer_phone', 'customer_address',
+        'order_date', 'expected_delivery_date', 'total_price', 'paid_amount',
+        'notes', 'status', 'created_at', 'updated_at', 'is_deleted',
+        'items', 'extras', 'payments', 'history'
+      ];
+      return data.keys().hasOnly(fields) &&
+             data.keys().size() == 17 &&
+             data.sync_id is string &&
+             data.sync_id == syncId &&
+             data.sync_id.size() >= 1 &&
+             data.sync_id.size() <= 128 &&
+             data.customer_name is string &&
+             data.customer_name.size() >= 1 &&
+             data.customer_name.size() <= 200 &&
+             data.customer_phone is string &&
+             data.customer_phone.size() <= 50 &&
+             data.customer_address is string &&
+             data.customer_address.size() <= 500 &&
+             data.order_date is string &&
+             data.order_date.size() >= 19 &&
+             data.order_date.size() <= 40 &&
+             (data.expected_delivery_date == null ||
+              (data.expected_delivery_date is string &&
+               data.expected_delivery_date.size() >= 19 &&
+               data.expected_delivery_date.size() <= 40)) &&
+             data.total_price is number && data.total_price >= 0 && data.total_price <= 10000000 &&
+             data.paid_amount is number && data.paid_amount >= 0 && data.paid_amount <= 10000000 &&
+             data.notes is string &&
+             data.notes.size() <= 2000 &&
+             data.status is string &&
+             data.status in [
+               'new', 'in_embroidery', 'ready_for_delivery',
+               'delivered', 'postponed', 'cancelled'
+             ] &&
+             data.created_at is string &&
+             data.created_at.size() >= 19 &&
+             data.created_at.size() <= 40 &&
+             data.updated_at is string &&
+             data.updated_at.size() >= 19 &&
+             data.updated_at.size() <= 40 &&
+             data.is_deleted is bool &&
+             data.is_deleted == false &&
+             data.items is list && data.items.size() <= 100 &&
+             (data.items.size() == 0 || isValidOrderItem(data.items[0])) &&
+             data.extras is list && data.extras.size() <= 50 &&
+             (data.extras.size() == 0 || isValidOrderExtra(data.extras[0])) &&
+             data.payments is list && data.payments.size() <= 100 &&
+             (data.payments.size() == 0 || isValidOrderPayment(data.payments[0])) &&
+             data.history is list && data.history.size() <= 200 &&
+             (data.history.size() == 0 || isValidOrderHistory(data.history[0]));
+    }
+
+    function isValidOrderCreate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? isValidTombstone(data, syncId)
+               : isValidFullOrder(data, syncId));
+    }
+
+    function isValidOrderUpdate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? ('created_at' in resource.data
+                   // Soft-delete merge onto an existing full document: only is_deleted and updated_at may change
+                   ? ('sync_id' in data &&
+                      data.sync_id is string &&
+                      data.sync_id == syncId &&
+                      data.sync_id == resource.data.sync_id &&
+                      data.sync_id.size() >= 1 &&
+                      data.sync_id.size() <= 128 &&
+                      'updated_at' in data &&
+                      data.updated_at is string &&
+                      data.updated_at.size() >= 19 &&
+                      data.updated_at.size() <= 40 &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_deleted', 'updated_at']))
+                   // Updating a tombstone with another tombstone
+                   : (isValidTombstone(data, syncId) &&
+                      data.sync_id == resource.data.sync_id))
+               // Full document update (or restoring a tombstone into a full document)
+               : (isValidFullOrder(data, syncId) &&
+                  data.sync_id == resource.data.sync_id &&
+                  (!('created_at' in resource.data) || data.created_at == resource.data.created_at)));
+    }
+
+    // Full stock movement document validator (micro-helpers inlined)
+    function isValidFullStockMovement(data, syncId) {
+      let fields = [
+        'sync_id', 'product_sync_id', 'order_sync_id',
+        'product_name', 'product_color', 'size',
+        'quantity_change', 'type', 'note',
+        'created_at', 'updated_at', 'is_deleted'
+      ];
+      return data.keys().hasOnly(fields) &&
+             data.keys().size() == 12 &&
+             data.sync_id is string &&
+             data.sync_id == syncId &&
+             data.sync_id.size() >= 1 &&
+             data.sync_id.size() <= 128 &&
+             (data.product_sync_id == null ||
+              (data.product_sync_id is string &&
+               data.product_sync_id.size() >= 1 &&
+               data.product_sync_id.size() <= 128)) &&
+             (data.order_sync_id == null ||
+              (data.order_sync_id is string &&
+               data.order_sync_id.size() >= 1 &&
+               data.order_sync_id.size() <= 128)) &&
+             data.product_name is string &&
+             data.product_name.size() >= 1 &&
+             data.product_name.size() <= 200 &&
+             data.product_color is string &&
+             data.product_color.size() <= 100 &&
+             data.size is string &&
+             data.size in ['S', 'M', 'L', 'XL', 'XXL', 'XXXL'] &&
+             data.quantity_change is int &&
+             data.quantity_change >= -100000 &&
+             data.quantity_change <= 100000 &&
+             data.type is string &&
+             data.type in [
+               'addition', 'order_deduction', 'cancellation_return',
+               'edit_adjustment', 'deletion_return', 'manual_adjustment'
+             ] &&
+             data.note is string &&
+             data.note.size() <= 1000 &&
+             data.created_at is string &&
+             data.created_at.size() >= 19 &&
+             data.created_at.size() <= 40 &&
+             data.created_at[4:5] == '-' &&
+             data.created_at[7:8] == '-' &&
+             data.created_at[10:11] == 'T' &&
+             data.updated_at is string &&
+             data.updated_at.size() >= 19 &&
+             data.updated_at.size() <= 40 &&
+             data.updated_at[4:5] == '-' &&
+             data.updated_at[7:8] == '-' &&
+             data.updated_at[10:11] == 'T' &&
+             data.is_deleted is bool &&
+             data.is_deleted == false;
+    }
+
+    function isValidStockMovementCreate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? isValidTombstone(data, syncId)
+               : isValidFullStockMovement(data, syncId));
+    }
+
+    function isValidStockMovementUpdate(data, syncId) {
+      return 'is_deleted' in data &&
+             data.is_deleted is bool &&
+             (data.is_deleted
+               ? ('created_at' in resource.data
+                   // Soft-delete merge onto an existing full document: only is_deleted and updated_at may change
+                   ? ('sync_id' in data &&
+                      data.sync_id is string &&
+                      data.sync_id == syncId &&
+                      data.sync_id == resource.data.sync_id &&
+                      data.sync_id.size() >= 1 &&
+                      data.sync_id.size() <= 128 &&
+                      'updated_at' in data &&
+                      data.updated_at is string &&
+                      data.updated_at.size() >= 19 &&
+                      data.updated_at.size() <= 40 &&
+                      data.updated_at[4:5] == '-' &&
+                      data.updated_at[7:8] == '-' &&
+                      data.updated_at[10:11] == 'T' &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_deleted', 'updated_at']))
+                   // Updating a tombstone with another tombstone
+                   : (isValidTombstone(data, syncId) &&
+                      data.sync_id == resource.data.sync_id))
+               // Full document update (or restoring a tombstone into a full document)
+               : (isValidFullStockMovement(data, syncId) &&
+                  data.sync_id == resource.data.sync_id &&
+                  (!('created_at' in resource.data) || data.created_at == resource.data.created_at)));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /shops/{shopId} {
+      // Only the shop owner or explicitly allowed members can read the shop metadata document
+      allow read: if isOwner(shopId) ||
+                    (isAuthenticated() &&
+                     isValidShopId(shopId) &&
+                     resource != null &&
+                     (resource.data.owner_uid == request.auth.uid ||
+                      ('allowed_uids' in resource.data &&
+                       resource.data.allowed_uids is list &&
+                       request.auth.uid in resource.data.allowed_uids)));
+
+      // Only the owner (whose auth.uid == shopId) can create, update, or delete the shop document
+      allow create: if isOwner(shopId) &&
+                      isValidShopId(shopId) &&
+                      uidUnchanged() &&
+                      isValidShopDoc(request.resource.data, shopId);
+
+      allow update: if isOwner(shopId) &&
+                      isValidShopId(shopId) &&
+                      uidNotModified() &&
+                      isValidShopDoc(request.resource.data, shopId) &&
+                      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['owner_uid', 'created_at']);
+
+      allow delete: if isOwner(shopId) && isValidShopId(shopId);
+
+      // Products subcollection
+      match /products/{syncId} {
+        allow read: if isShopMember(shopId);
+        allow create: if isShopMember(shopId) && isValidProductCreate(request.resource.data, syncId);
+        allow update: if isShopMember(shopId) && isValidProductUpdate(request.resource.data, syncId);
+        allow delete: if false; // App uses soft-delete tombstones (is_deleted: true) for multi-device sync
+      }
+
+      // Orders subcollection (contains customer PII)
+      match /orders/{syncId} {
+        allow read: if isShopMember(shopId);
+        allow create: if isShopMember(shopId) && isValidOrderCreate(request.resource.data, syncId);
+        allow update: if isShopMember(shopId) && isValidOrderUpdate(request.resource.data, syncId);
+        allow delete: if false; // App uses soft-delete tombstones (is_deleted: true) for multi-device sync
+      }
+
+      // Stock movements subcollection
+      match /stock_movements/{syncId} {
+        allow read: if isShopMember(shopId);
+        allow create: if isShopMember(shopId) && isValidStockMovementCreate(request.resource.data, syncId);
+        allow update: if isShopMember(shopId) && isValidStockMovementUpdate(request.resource.data, syncId);
+        allow delete: if false; // App uses soft-delete tombstones (is_deleted: true) for multi-device sync
+      }
+    }
+
+    // Default deny all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
