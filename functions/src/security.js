@@ -9,7 +9,7 @@ function safeEqual(given, expected) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-// OpenWA signs the raw body: X-OpenWA-Signature: sha256=<hex HMAC>.
+// Meta signs the raw body with the app secret: X-Hub-Signature-256: sha256=<hex HMAC>.
 function verifySignature(rawBody, header, secret) {
   if (!secret || !rawBody) return false;
   return safeEqual(header, `sha256=${crypto.createHmac('sha256', secret).update(rawBody).digest('hex')}`);

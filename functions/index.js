@@ -11,12 +11,14 @@ const { defineSecret, defineString } = require('firebase-functions/params');
 
 const { sendOrderToFactory } = require('./src/whatsappNotifier');
 const { MAX_ATTEMPTS, becameConfirmed, deliver } = require('./src/delivery');
-const { safeEqual, verifySignature } = require('./src/security');
+const { safeEqual } = require('./src/security');
+const { handleWebhook, statusPatch } = require('./src/webhook');
 const { alert } = require('./src/alert');
 
-const apiKey = defineSecret('OPENWA_API_KEY');
+const waToken = defineSecret('WA_TOKEN');
+const waAppSecret = defineSecret('WA_APP_SECRET');
+const waVerifyToken = defineSecret('WA_VERIFY_TOKEN');
 const adminKey = defineSecret('ADMIN_API_KEY');
-const webhookSecret = defineSecret('OPENWA_WEBHOOK_SECRET');
 const region = defineString('NOTIFY_REGION', { default: 'europe-west1' });
 
 initializeApp();
@@ -30,11 +32,11 @@ const shopRef = () => getFirestore().collection('shops').doc(shopId());
 // so adding them there would break every later sync of that order. Clients cannot read this.
 const stateRef = (orderId) => shopRef().collection('factory_notifications').doc(orderId);
 
-function enqueue(orderId, scheduleDelaySeconds = 0) {
+function enqueue(orderId) {
   const location = process.env.NOTIFY_REGION || 'europe-west1';
   return getFunctions()
     .taskQueue(`locations/${location}/functions/sendFactoryOrder`)
-    .enqueue({ orderId }, { scheduleDelaySeconds });
+    .enqueue({ orderId });
 }
 
 exports.onOrderConfirmed = onDocumentWritten(
@@ -50,7 +52,7 @@ exports.onOrderConfirmed = onDocumentWritten(
 
 exports.sendFactoryOrder = onTaskDispatched(
   {
-    secrets: [apiKey],
+    secrets: [waToken],
     concurrency: 1,
     retryConfig: { maxAttempts: MAX_ATTEMPTS, minBackoffSeconds: 30, maxBackoffSeconds: 600 },
     rateLimits: { maxConcurrentDispatches: 1 },
@@ -63,10 +65,9 @@ exports.sendFactoryOrder = onTaskDispatched(
       getOrder: async () => (await shopRef().collection('orders').doc(orderId).get()).data(),
       send: async (order) => {
         const result = await sendOrderToFactory(order);
-        console.log(`Order ${orderId} accepted by OpenWA for ${result.maskedPhone}`);
+        if (!result.dryRun) console.log(`Order ${orderId} accepted by WhatsApp for ${result.maskedPhone}`);
         return result;
       },
-      reschedule: (seconds) => enqueue(orderId, seconds),
       alert,
     });
     console.log(`Order ${orderId}: ${outcome}`);
@@ -89,13 +90,26 @@ exports.resendFactoryOrder = onRequest({ secrets: [adminKey] }, async (req, res)
   return res.status(202).send('Queued');
 });
 
-exports.openwaWebhook = onRequest({ secrets: [webhookSecret] }, async (req, res) => {
-  if (!verifySignature(req.rawBody, req.get('X-OpenWA-Signature'), webhookSecret.value())) {
-    return res.status(401).send('Bad signature');
+async function applyStatus(status) {
+  const found = await shopRef().collection('factory_notifications')
+    .where('wa_message_id', '==', status.id).limit(1).get();
+  if (found.empty) {
+    console.log(`Status ${status.status} for a message with no order: ${status.id}`);
+    return null;
   }
-  const { event, data } = req.body;
-  if (event === 'session.status' && ['disconnected', 'failed', 'action_required'].includes(data?.status)) {
-    await alert(`OpenWA WhatsApp session is ${data.status}: factory messages will not be sent`);
-  }
-  return res.status(200).send('ok');
-});
+  const { ref } = found.docs[0];
+  return getFirestore().runTransaction(async (tx) => {
+    const patch = statusPatch((await tx.get(ref)).data() ?? {}, status);
+    if (patch) tx.set(ref, patch, { merge: true });
+    return patch;
+  });
+}
+
+exports.whatsappWebhook = onRequest({ secrets: [waAppSecret, waVerifyToken] }, (req, res) =>
+  handleWebhook(req, res, {
+    appSecret: waAppSecret.value(),
+    verifyToken: waVerifyToken.value(),
+    applyStatus,
+    alert,
+    log: console.log,
+  }));

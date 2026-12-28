@@ -13,7 +13,7 @@ function becameConfirmed(before, after) {
 
 // Must run one at a time (the task queue has concurrency 1): that is what prevents double sends.
 // Throwing asks Cloud Tasks to retry with exponential backoff.
-async function deliver({ getState, saveState, getOrder, send, reschedule, alert, now = () => new Date() }) {
+async function deliver({ getState, saveState, getOrder, send, alert, now = () => new Date() }) {
   const state = (await getState()) ?? {};
   if (state.factory_notified) return 'already-sent';
   if (state.factory_notify_failed) return 'already-failed';
@@ -26,7 +26,7 @@ async function deliver({ getState, saveState, getOrder, send, reschedule, alert,
   try {
     result = await send(order);
   } catch (error) {
-    const failed = attempts >= MAX_ATTEMPTS;
+    const failed = error.permanent === true || attempts >= MAX_ATTEMPTS;
     await saveState({
       factory_notified: false,
       factory_notify_failed: failed,
@@ -37,20 +37,21 @@ async function deliver({ getState, saveState, getOrder, send, reschedule, alert,
       await alert(`Factory WhatsApp failed for order ${order.sync_id}: ${error.message}`);
       return 'failed';
     }
-    if (error.retryAfterSeconds) {
-      await reschedule(error.retryAfterSeconds);
-      return 'rescheduled';
-    }
     throw error;
   }
 
+  if (result.dryRun) return 'dry-run'; // nothing was sent, so the order stays sendable
+
+  // shortcut: Meta has no idempotency key, so a timeout after it accepted the message, or a failed
+  // save here, can send twice; needs a provider-side lookup if that ever matters.
   await saveState({
     factory_notified: true,
     factory_notify_failed: false,
     factory_notified_at: now().toISOString(),
     factory_notify_attempts: attempts,
     factory_notify_last_error: null,
-    openwa_message_id: result.messageId,
+    wa_message_id: result.messageId,
+    wa_status: null,
   });
   return 'sent';
 }
