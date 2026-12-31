@@ -171,17 +171,35 @@ class FirebaseSyncService {
     }
   }
 
-  Future<bool> _ensureAuthenticated() async {
-    if (!FirebaseInitializer.isInitialized) return false;
-    if (FirebaseAuth.instance.currentUser != null) return true;
+  Future<({bool ok, String? error, bool isNetworkError})>
+      _ensureAuthenticated() async {
+    if (!FirebaseInitializer.isInitialized) {
+      return (ok: false, error: 'لم يتم تهيئة Firebase على هذا الجهاز', isNetworkError: false);
+    }
+    if (FirebaseAuth.instance.currentUser != null) {
+      return (ok: true, error: null, isNetworkError: false);
+    }
     try {
       await FirebaseAuth.instance
           .signInAnonymously()
           .timeout(const Duration(seconds: 12));
-      return FirebaseAuth.instance.currentUser != null;
+      if (FirebaseAuth.instance.currentUser != null) {
+        return (ok: true, error: null, isNetworkError: false);
+      }
+      return (
+        ok: false,
+        error: 'تعذرت المصادقة التلقائية مع Firebase',
+        isNetworkError: false,
+      );
     } catch (e) {
-      debugPrint('Anonymous auth skipped/offline: $e');
-      return false;
+      debugPrint('Anonymous auth failed: $e');
+      final isNet = _isNetworkOrTimeoutError(e);
+      String msg = e.toString();
+      if (e is FirebaseAuthException && e.code == 'operation-not-allowed') {
+        msg =
+            'المصادقة المجهولة (Anonymous Auth) غير مفعلة في إعدادات Firebase Authentication';
+      }
+      return (ok: false, error: msg, isNetworkError: isNet);
     }
   }
 
@@ -259,8 +277,8 @@ class FirebaseSyncService {
         .collection(name);
   }
 
-  /// تنفيذ دورة مزامنة كاملة: المصادقة الصامتة، رفع التعديلات والصور إلى ImgBB، ثم سحب التحديثات من Firestore
-  Future<void> syncNow() async {
+  /// تنفيذ دورة مزامنة كاملة: المصادقة الصامتة، رفع التعديلات والصور، ثم سحب التحديثات من Firestore
+  Future<void> syncNow({bool forceAttempt = false}) async {
     try {
       final latestConn = await Connectivity().checkConnectivity();
       _isOnline = _hasConnection(latestConn);
@@ -282,7 +300,7 @@ class FirebaseSyncService {
       return;
     }
 
-    if (!_isOnline) {
+    if (!_isOnline && !forceAttempt) {
       final pending = await _safePendingCount();
       _emitState(
         _state.copyWith(
@@ -302,46 +320,113 @@ class FirebaseSyncService {
     _syncInProgress = true;
     _emitState(_state.copyWith(phase: SyncPhase.syncing, clearError: true));
 
+    Object? firstNonNetworkError;
+    bool sawNetworkError = false;
+    bool didPull = false;
+
     try {
       // 0. مصادقة تلقائية صامتة مع Firebase بدون طلب أي تسجيل دخول من المستخدم
-      final authed = await _ensureAuthenticated();
-      if (!authed) {
-        final pendingOffline = await _safePendingCount();
+      final authResult = await _ensureAuthenticated();
+      if (!authResult.ok) {
+        final pendingAfterAuth = await _safePendingCount();
+        if (authResult.isNetworkError) {
+          _emitState(
+            _state.copyWith(
+              pendingCount: pendingAfterAuth,
+              phase: SyncPhase.offline,
+              clearError: true,
+            ),
+          );
+        } else {
+          _emitState(
+            _state.copyWith(
+              pendingCount: pendingAfterAuth,
+              phase: SyncPhase.error,
+              errorMessage: authResult.error,
+            ),
+          );
+        }
+        return;
+      }
+
+      // 1. سحب ودمج البيانات السحابية أولاً أو حتى لو تعثر رفع عنصر محلي
+      //    حتى يحصل الهاتف الجديد دائماً على بيانات المتجر من قاعدة البيانات.
+      try {
+        didPull =
+            await _pullAllFromCloud().timeout(const Duration(seconds: 25));
+      } catch (e) {
+        debugPrint('Cloud pull error: $e');
+        if (_isNetworkOrTimeoutError(e)) {
+          sawNetworkError = true;
+        } else {
+          firstNonNetworkError ??= e;
+        }
+      }
+
+      // 2. رفع جميع التعديلات والعمليات المؤجلة من الطابور المحلي (كل عنصر بشكل مستقل)
+      try {
+        final pushErrors =
+            await _pushPendingOutbox().timeout(const Duration(seconds: 30));
+        for (final err in pushErrors) {
+          if (_isNetworkOrTimeoutError(err)) {
+            sawNetworkError = true;
+          } else {
+            firstNonNetworkError ??= err;
+          }
+        }
+      } catch (e) {
+        debugPrint('Outbox push error: $e');
+        if (_isNetworkOrTimeoutError(e)) {
+          sawNetworkError = true;
+        } else {
+          firstNonNetworkError ??= e;
+        }
+      }
+
+      // 3. التأكد من رفع أي صور محلية لم تُرفع بعد إلى ImgBB وتحديث رابطها في Firestore
+      try {
+        await _retryPendingImageUploads().timeout(const Duration(seconds: 30));
+      } catch (e) {
+        debugPrint('Image upload retry error: $e');
+        // لا نمنع إتمام المزامنة السحابية للبيانات بسبب تعثر رفع صورة
+      }
+
+      // 4. التأكد من تفعيل المستمعات اللحظية لتلقي التعديلات فوراً
+      _attachRealtimeListeners();
+
+      final pendingAfter = await _safePendingCount();
+      if (firstNonNetworkError != null) {
         _emitState(
           _state.copyWith(
-            pendingCount: pendingOffline,
+            isOnline: true,
+            isFirebaseReady: true,
+            pendingCount: pendingAfter,
+            phase: SyncPhase.error,
+            errorMessage: firstNonNetworkError.toString(),
+          ),
+        );
+      } else if (sawNetworkError) {
+        _emitState(
+          _state.copyWith(
+            isOnline: _isOnline,
+            isFirebaseReady: true,
+            pendingCount: pendingAfter,
             phase: SyncPhase.offline,
             clearError: true,
           ),
         );
-        return;
+      } else {
+        _emitState(
+          _state.copyWith(
+            isOnline: true,
+            isFirebaseReady: true,
+            pendingCount: pendingAfter,
+            lastSyncAt: DateTime.now(),
+            phase: SyncPhase.synced,
+            clearError: true,
+          ),
+        );
       }
-      // 1. رفع جميع التعديلات والعمليات المؤجلة من الطابور المحلي
-      await _pushPendingOutbox().timeout(const Duration(seconds: 30));
-
-      // 2. التأكد من رفع أي صور محلية لم تُرفع بعد إلى ImgBB وتحديث رابطها في Firestore
-      await _retryPendingImageUploads().timeout(const Duration(seconds: 30));
-
-      // 3. سحب ودمج البيانات السحابية (المنتجات ثم الطلبات ثم حركات المخزون)
-      final didPull =
-          await _pullAllFromCloud().timeout(const Duration(seconds: 20));
-
-      // التأكد من تفعيل المستمعات اللحظية
-      if (_productsSub == null) {
-        _attachRealtimeListeners();
-      }
-
-      final pendingAfter = await _safePendingCount();
-      _emitState(
-        _state.copyWith(
-          isOnline: _isOnline,
-          isFirebaseReady: true,
-          pendingCount: pendingAfter,
-          lastSyncAt: DateTime.now(),
-          phase: SyncPhase.synced,
-          clearError: true,
-        ),
-      );
 
       if (didPull) {
         onRemoteDataApplied?.call();
@@ -381,19 +466,30 @@ class FirebaseSyncService {
         FirebaseAuth.instance.currentUser == null) {
       return;
     }
-    if (_productsSub != null) return;
 
-    _productsSub = _collection('products').snapshots().listen(
+    _productsSub ??= _collection('products').snapshots().listen(
       (snap) => _handleRemoteSnapshot(snap, 'product'),
-      onError: (e) => debugPrint('Products snapshot error: $e'),
+      onError: (e) {
+        debugPrint('Products snapshot error: $e');
+        _productsSub?.cancel();
+        _productsSub = null;
+      },
     );
-    _ordersSub = _collection('orders').snapshots().listen(
+    _ordersSub ??= _collection('orders').snapshots().listen(
       (snap) => _handleRemoteSnapshot(snap, 'order'),
-      onError: (e) => debugPrint('Orders snapshot error: $e'),
+      onError: (e) {
+        debugPrint('Orders snapshot error: $e');
+        _ordersSub?.cancel();
+        _ordersSub = null;
+      },
     );
-    _movementsSub = _collection('stock_movements').snapshots().listen(
+    _movementsSub ??= _collection('stock_movements').snapshots().listen(
       (snap) => _handleRemoteSnapshot(snap, 'stock_movement'),
-      onError: (e) => debugPrint('Movements snapshot error: $e'),
+      onError: (e) {
+        debugPrint('Movements snapshot error: $e');
+        _movementsSub?.cancel();
+        _movementsSub = null;
+      },
     );
   }
 
@@ -451,7 +547,7 @@ class FirebaseSyncService {
     return rows.isNotEmpty;
   }
 
-  Future<void> _pushPendingOutbox() async {
+  Future<List<Object>> _pushPendingOutbox() async {
     final db = await _dbHelper.database;
     final rows = await db.query(
       'sync_outbox',
@@ -464,6 +560,7 @@ class FirebaseSyncService {
       ''',
     );
 
+    final errors = <Object>[];
     for (final entry in rows) {
       final outboxId = entry['id'] as int;
       final entityType = entry['entity_type'] as String;
@@ -471,27 +568,33 @@ class FirebaseSyncService {
       final action = entry['action'] as String;
       final updatedAt = entry['updated_at'] as String;
 
-      if (action == 'delete') {
-        final colName = _collectionNameForType(entityType);
-        await _collection(colName).doc(syncId).set({
-          'sync_id': syncId,
-          'is_deleted': true,
-          'updated_at': updatedAt,
-        }, SetOptions(merge: true));
+      try {
+        if (action == 'delete') {
+          final colName = _collectionNameForType(entityType);
+          await _collection(colName).doc(syncId).set({
+            'sync_id': syncId,
+            'is_deleted': true,
+            'updated_at': updatedAt,
+          }, SetOptions(merge: true));
+          await db.delete('sync_outbox', where: 'id = ?', whereArgs: [outboxId]);
+          continue;
+        }
+
+        if (entityType == 'product') {
+          await _pushProduct(db, syncId);
+        } else if (entityType == 'order') {
+          await _pushOrder(db, syncId);
+        } else if (entityType == 'stock_movement') {
+          await _pushStockMovement(db, syncId);
+        }
+
         await db.delete('sync_outbox', where: 'id = ?', whereArgs: [outboxId]);
-        continue;
+      } catch (e) {
+        debugPrint('Outbox item failed ($entityType/$syncId): $e');
+        errors.add(e);
       }
-
-      if (entityType == 'product') {
-        await _pushProduct(db, syncId);
-      } else if (entityType == 'order') {
-        await _pushOrder(db, syncId);
-      } else if (entityType == 'stock_movement') {
-        await _pushStockMovement(db, syncId);
-      }
-
-      await db.delete('sync_outbox', where: 'id = ?', whereArgs: [outboxId]);
     }
+    return errors;
   }
 
   String _collectionNameForType(String type) {
@@ -805,8 +908,9 @@ class FirebaseSyncService {
   Future<bool> _pullAllFromCloud() async {
     final db = await _dbHelper.database;
     bool changed = false;
+    const options = GetOptions(source: Source.serverAndCache);
 
-    final prodSnap = await _collection('products').get();
+    final prodSnap = await _collection('products').get(options);
     for (final doc in prodSnap.docs) {
       final data = doc.data();
       final syncId = (data['sync_id'] as String?) ?? doc.id;
@@ -814,7 +918,7 @@ class FirebaseSyncService {
       if (await _mergeRemoteProduct(db, syncId, data)) changed = true;
     }
 
-    final ordersSnap = await _collection('orders').get();
+    final ordersSnap = await _collection('orders').get(options);
     for (final doc in ordersSnap.docs) {
       final data = doc.data();
       final syncId = (data['sync_id'] as String?) ?? doc.id;
@@ -822,7 +926,7 @@ class FirebaseSyncService {
       if (await _mergeRemoteOrder(db, syncId, data)) changed = true;
     }
 
-    final movSnap = await _collection('stock_movements').get();
+    final movSnap = await _collection('stock_movements').get(options);
     for (final doc in movSnap.docs) {
       final data = doc.data();
       final syncId = (data['sync_id'] as String?) ?? doc.id;

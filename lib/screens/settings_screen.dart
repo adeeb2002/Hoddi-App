@@ -86,7 +86,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               : () async {
                                   await ref
                                       .read(syncStatusProvider.notifier)
-                                      .syncNow();
+                                      .syncNow(forceAttempt: true);
                                   if (!context.mounted) return;
                                   final after = ref.read(syncStatusProvider);
                                   ScaffoldMessenger.of(context)

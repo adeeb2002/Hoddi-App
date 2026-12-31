@@ -50,12 +50,66 @@ void main() {
   late BackupService backupService;
 
   setUp(() async {
-    dbHelper = DatabaseHelper.forTesting(seedOnInit: false);
+    dbHelper = DatabaseHelper.forTesting();
     await dbHelper.database;
     inventoryRepo = InventoryRepository(dbHelper);
     orderRepo = OrderRepository(dbHelper);
     backupService = BackupService(dbHelper);
   });
+
+  Future<void> seedTestData(DatabaseHelper helper) async {
+    final inv = InventoryRepository(helper);
+    final ord = OrderRepository(helper);
+    final now = DateTime.now();
+    final p1 = await inv.addProduct(Product(
+      name: 'هودي قطن ثقيل أوفرسايز',
+      color: 'أسود',
+      costPrice: 65,
+      sellingPrice: 130,
+      qtyS: 4,
+      qtyM: 8,
+      qtyL: 2,
+      qtyXL: 0,
+      qtyXXL: 5,
+      qtyXXXL: 2,
+      createdAt: now,
+      updatedAt: now,
+    ));
+    await inv.addProduct(Product(
+      name: 'هودي قطن ثقيل أوفرسايز',
+      color: 'بيج',
+      costPrice: 65,
+      sellingPrice: 130,
+      qtyS: 6,
+      qtyM: 3,
+      qtyL: 7,
+      qtyXL: 4,
+      qtyXXL: 0,
+      qtyXXXL: 0,
+      createdAt: now,
+      updatedAt: now,
+    ));
+    await ord.createOrder(
+      customerName: 'أحمد خالد',
+      customerPhone: '0599123456',
+      customerAddress: 'غزة - الرمال',
+      orderDate: now.subtract(const Duration(days: 5)),
+      expectedDeliveryDate: now.subtract(const Duration(days: 1)),
+      initialDeposit: 100,
+      items: [
+        OrderItem(
+          orderId: 0,
+          productId: p1,
+          productName: 'هودي قطن ثقيل أوفرسايز',
+          productColor: 'أسود',
+          size: HoodieSize.l,
+          quantity: 1,
+          unitPrice: 130,
+          unitCost: 65,
+        ),
+      ],
+    );
+  }
 
   tearDown(() async {
     await dbHelper.close();
@@ -379,7 +433,7 @@ void main() {
       return tempDir.path;
     });
 
-    await dbHelper.seedDataIfEmpty(await dbHelper.database);
+    await seedTestData(dbHelper);
     final orders = await orderRepo.getAllOrders();
     expect(orders.isNotEmpty, isTrue);
 
@@ -403,21 +457,23 @@ void main() {
     await tempDir.delete(recursive: true);
   });
 
-  test('فتح قاعدة البيانات بشكل متزامن من عدة مزودات مع تعبئة البيانات الأولية بدون قفل', () async {
-    final seededHelper = DatabaseHelper.forTesting(seedOnInit: true);
+  test('فتح قاعدة البيانات بشكل متزامن من عدة مزودات تكون فارغة بدون أي بيانات وهمية', () async {
+    final freshHelper = DatabaseHelper.forTesting();
     final dbs = await Future.wait([
-      seededHelper.database,
-      seededHelper.database,
-      seededHelper.database,
+      freshHelper.database,
+      freshHelper.database,
+      freshHelper.database,
     ]);
     expect(dbs[0], same(dbs[1]));
     expect(dbs[1], same(dbs[2]));
 
-    final invRepo = InventoryRepository(seededHelper);
-    final ordRepo = OrderRepository(seededHelper);
-    expect((await invRepo.getAllProducts()).length, 5);
-    expect((await ordRepo.getAllOrders()).length, 6);
-    await seededHelper.close();
+    final invRepo = InventoryRepository(freshHelper);
+    final ordRepo = OrderRepository(freshHelper);
+    expect(await invRepo.getAllProducts(), isEmpty);
+    expect(await ordRepo.getAllOrders(), isEmpty);
+    expect(await invRepo.getStockMovements(), isEmpty);
+    expect(await freshHelper.getPendingSyncCount(), 0);
+    await freshHelper.close();
   });
 
   testWidgets('اختبار شاشات التطبيق الأساسية بالبيانات التجريبية بدون أخطاء تخطيط', (
@@ -432,8 +488,9 @@ void main() {
     late DashboardStats seededStats;
 
     await tester.runAsync(() async {
-      final seededHelper = DatabaseHelper.forTesting(seedOnInit: true);
+      final seededHelper = DatabaseHelper.forTesting();
       await seededHelper.database;
+      await seedTestData(seededHelper);
       final invRepo = InventoryRepository(seededHelper);
       final ordRepo = OrderRepository(seededHelper);
       seededProducts = await invRepo.getAllProducts();
@@ -559,8 +616,9 @@ void main() {
     late OrderDetails firstOrderDetails;
 
     await tester.runAsync(() async {
-      final seededHelper = DatabaseHelper.forTesting(seedOnInit: true);
+      final seededHelper = DatabaseHelper.forTesting();
       await seededHelper.database;
+      await seedTestData(seededHelper);
       final invRepo = InventoryRepository(seededHelper);
       final ordRepo = OrderRepository(seededHelper);
       seededProducts = await invRepo.getAllProducts();
@@ -1034,7 +1092,7 @@ class _FakeSyncStatusNotifier extends SyncStatusNotifier {
   }
 
   @override
-  Future<void> syncNow() async {
+  Future<void> syncNow({bool forceAttempt = false}) async {
     syncCalls++;
     state = afterSyncState;
   }

@@ -59,7 +59,8 @@ class SyncStatusNotifier extends StateNotifier<SyncStatusState> {
     _ref.invalidate(dashboardStatsProvider);
   }
 
-  Future<void> syncNow() => _service.syncNow();
+  Future<void> syncNow({bool forceAttempt = false}) =>
+      _service.syncNow(forceAttempt: forceAttempt);
 
   @override
   void dispose() {

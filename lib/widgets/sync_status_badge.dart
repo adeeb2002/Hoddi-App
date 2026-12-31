@@ -55,7 +55,9 @@ class SyncStatusBadge extends ConsumerWidget {
 
           if (syncState.isFirebaseReady &&
               syncState.phase != SyncPhase.disabled) {
-            await ref.read(syncStatusProvider.notifier).syncNow();
+            await ref
+                .read(syncStatusProvider.notifier)
+                .syncNow(forceAttempt: true);
             if (!context.mounted) return;
             final after = ref.read(syncStatusProvider);
             ScaffoldMessenger.of(context)
